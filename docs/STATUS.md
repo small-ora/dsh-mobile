@@ -6,9 +6,9 @@
 
 | 项 | 当前 |
 | --- | --- |
-| 项目 / App / 插件 | **v0.1.16**（App `0.1.16`，插件 `0.1.16`，网关 `0.1.16`） |
-| 最新 Release | https://github.com/small-ora/dsh-mobile/releases/tag/v0.1.16 |
-| 发布资产 | `dsh-mobile-v0.1.16.apk`（arm64-v8a，Android 12+）、`dsh-mobile-plugin-0.1.16.tgz`、各自 `.sha256` |
+| 项目 / App / 插件 | **v0.1.17**（App `0.1.17`，插件 `0.1.17`，网关 `0.1.17`） |
+| 最新 Release | https://github.com/small-ora/dsh-mobile/releases/tag/v0.1.17 |
+| 发布资产 | `dsh-mobile-v0.1.17.apk`（arm64-v8a，Android 12+）、`dsh-mobile-plugin-0.1.17.tgz`、各自 `.sha256` |
 
 ## 组件状态
 
