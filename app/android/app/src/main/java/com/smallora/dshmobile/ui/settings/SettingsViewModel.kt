@@ -7,17 +7,20 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.smallora.dshmobile.core.AppContainer
 import com.smallora.dshmobile.core.BackgroundService
+import com.smallora.dshmobile.core.ChatHistoryCache
 import com.smallora.dshmobile.core.ConnState
 import com.smallora.dshmobile.core.DeviceInfo
 import com.smallora.dshmobile.core.ServerProfile
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * 设置页状态机：服务器管理 / 改口令 / 设备撤销 / 通知 / 后台间隔 / 外观。
+ * 设置页状态机：服务器管理 / 改口令 / 设备撤销 / 通知 / 后台间隔 / 外观 / 对话缓存。
  * 远程访问只读说明（Cloudflare 通道 → 本机 8790），v3 不在 App 内配置隧道凭据。
  */
 class SettingsViewModel(private val container: AppContainer) : ViewModel() {
@@ -34,6 +37,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         val devicesLoading: Boolean = false,
         val busy: Boolean = false,
         val toast: String? = null,
+        /** 已缓存的会话数（对话历史本地缓存）。 */
+        val cacheSessions: Int = 0,
+        /** 缓存占用字节数。 */
+        val cacheBytes: Long = 0,
     ) {
         val currentServer: ServerProfile?
             get() = servers.firstOrNull { it.id == currentServerId }
@@ -50,6 +57,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     init {
         // 首次进入刷新一次设备列表（失败静默，用户可点开设备管理重试）
         refreshDevices()
+        refreshCacheStats()
     }
 
     private fun readStore(): UiState = UiState(
@@ -185,6 +193,39 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     fun setTheme(mode: String) {
         store.themeMode = mode
         _state.update { it.copy(themeMode = mode) }
+    }
+
+    // ------------------------------------------------------------ 对话缓存
+
+    /** 读取对话缓存占用（IO）。 */
+    fun refreshCacheStats() {
+        viewModelScope.launch {
+            val stats = withContext(Dispatchers.IO) {
+                runCatching { container.chatCache.stats() }
+                    .getOrDefault(ChatHistoryCache.Stats(0, 0L))
+            }
+            _state.update { it.copy(cacheSessions = stats.sessions, cacheBytes = stats.bytes) }
+        }
+    }
+
+    /** 清除全部服务器的对话历史缓存（设置页二次确认后调用）。 */
+    fun clearChatCache() {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { container.chatCache.clearAll() }.isSuccess
+            }
+            val stats = withContext(Dispatchers.IO) {
+                runCatching { container.chatCache.stats() }
+                    .getOrDefault(ChatHistoryCache.Stats(0, 0L))
+            }
+            _state.update {
+                it.copy(
+                    cacheSessions = stats.sessions,
+                    cacheBytes = stats.bytes,
+                    toast = if (ok) "对话缓存已清除" else "清除失败，请重试",
+                )
+            }
+        }
     }
 
     companion object {

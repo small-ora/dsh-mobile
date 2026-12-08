@@ -70,6 +70,7 @@ fun SettingsScreen(container: AppContainer, nav: AppNavState) {
     var showBgInterval by remember { mutableStateOf(false) }
     var showTheme by remember { mutableStateOf(false) }
     var showLogout by remember { mutableStateOf(false) }
+    var showClearCache by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.toast) {
         if (state.toast != null) {
@@ -185,6 +186,16 @@ fun SettingsScreen(container: AppContainer, nav: AppNavState) {
                     value = themeLabel(state.themeMode),
                     showDivider = false,
                     onClick = { showTheme = true },
+                )
+            }
+
+            item { SectionHeader("存储") }
+            item {
+                SettingRow(
+                    title = "清除对话缓存",
+                    subtitle = cacheSubtitle(state.cacheSessions, state.cacheBytes),
+                    showDivider = false,
+                    onClick = { showClearCache = true },
                 )
             }
 
@@ -349,6 +360,41 @@ fun SettingsScreen(container: AppContainer, nav: AppNavState) {
                         }
                     }
                 }
+            },
+            containerColor = colors.surface,
+        )
+    }
+
+    if (showClearCache) {
+        AlertDialog(
+            onDismissRequest = { showClearCache = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    showClearCache = false
+                    vm.clearChatCache()
+                }) {
+                    Text("清除", style = typography.bodyMedium, color = colors.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearCache = false }) {
+                    Text("取消", style = typography.bodyMedium, color = colors.onSurfaceVariant)
+                }
+            },
+            title = {
+                Text(
+                    "清除对话缓存",
+                    style = typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.onSurface,
+                )
+            },
+            text = {
+                Text(
+                    "将删除本机已缓存的历史对话（${cacheSubtitle(state.cacheSessions, state.cacheBytes)}），" +
+                        "不影响服务端会话；再次进入会话会重新从服务端拉取。",
+                    style = typography.bodyMedium,
+                    color = colors.onSurfaceVariant,
+                )
             },
             containerColor = colors.surface,
         )
@@ -779,4 +825,19 @@ private fun intervalLabel(seconds: Int): String = when (seconds) {
     300 -> "5 分钟"
     900 -> "15 分钟"
     else -> "${seconds / 60} 分钟"
+}
+
+/** 对话缓存占用文案：会话数 + 可读体积（不含服务器列表/图片）。 */
+private fun cacheSubtitle(sessions: Int, bytes: Long): String {
+    if (sessions <= 0) return "暂无缓存（进入会话后自动缓存历史）"
+    return "已缓存 $sessions 个会话 · ${formatBytes(bytes)}"
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024) return String.format("%.0f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024) return String.format("%.1f MB", mb)
+    return String.format("%.2f GB", mb / 1024.0)
 }
