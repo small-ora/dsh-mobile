@@ -381,7 +381,7 @@ class AppNavState { var route: Route; fun go(route: Route); fun back() }
 ### 5.5 测试
 
 - core：`app/src/test/java/.../JsonTest.kt`、`RepositoryTest.kt`（JVM，`testImplementation 'org.json:json:20240303'`），覆盖 JSON 解析、事件归一化、去重/排序。
-- core 对话历史缓存（JVM）：`ChatHistoryCacheTest`（16 例，文件格式/roundtrip/损坏与版本容错/LRU 淘汰/单文件裁剪/路径安全）、
+- core 对话历史缓存（JVM）：`ChatHistoryCacheTest`（17 例，文件格式/roundtrip/损坏与版本容错/LRU 淘汰/单文件裁剪/路径安全）、
   `ChatHistoryMergeTest`（8 例，`ChatReducer.replayHistory` 重放与快照合并等价、投影/字段保留）、
   `ChatHistoryRepositoryTest`（8 例，缓存命中/快照合并/缺口补齐/翻页写回/重启/多服务器/无缓存回归/损坏容错）。
 - ui：`app/android/app/src/test/java/com/smallora/dshmobile/ui/md/MarkdownTest.kt`（纯 JVM，验证转义与代码块；允许写在 src/test 下，视为 ui 的测试文件）；Compose UI 走真机验收。
