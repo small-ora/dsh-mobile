@@ -71,19 +71,56 @@ object ChatReducer {
                 }
             }
         }
-        // 重连时若仍有活跃的助手流，恢复其已累积文本（紧凑基线）
+        return applyAssistantStreamBaseline(next, snapshot)
+    }
+
+    /**
+     * 重放本地缓存的历史事件（seq 升序），用于「进入会话先显示缓存」。
+     *
+     * 先应用投影（title/goal/todos/selection）与 cwd，再按顺序重放事件——事件里的
+     * `session/title`、`goal/change`、`todo/write` 会覆盖投影，与服务端快照的重放语义一致。
+     * pending/queued/permission/commands/error/dismissedGoalId 等**非历史字段**保留 [base] 的值；
+     * 流式占位不注入（由 [applyAssistantStreamBaseline] 在快照到达后恢复）。
+     *
+     * 纯函数（JVM 可测）。
+     */
+    fun replayHistory(
+        base: ChatUiState,
+        events: List<JSONObject>,
+        projections: JSONObject?,
+        cwd: String?,
+        hasMore: Boolean,
+    ): ChatUiState {
+        var next = base.copy(
+            items = emptyList(),
+            hasMore = hasMore,
+            loadingOlder = false,
+            cwd = cwd ?: base.cwd,
+        )
+        if (projections != null) {
+            next = next.copy(
+                title = projections.strOrNull("title") ?: next.title,
+                goal = Json.parseGoalFromProjection(projections) ?: next.goal,
+                todos = Json.parseTodos(projections),
+                selection = Json.parseSelectionFromProjection(projections) ?: next.selection,
+            )
+        }
+        for (event in events) next = applyEvent(next, event)
+        return next
+    }
+
+    /** 从 follow opening snapshot 恢复进行中的助手流式文本（紧凑基线）。 */
+    fun applyAssistantStreamBaseline(state: ChatUiState, snapshot: JSONObject): ChatUiState {
         val baseline = snapshot.objOrNull("assistantStream")
         val attempt = baseline?.objOrNull("activeAttempt")
-        val stream = attempt?.arrOrNull("stream")
-        if (stream != null) {
-            for (i in 0 until stream.length()) {
-                val chunkFrame = stream.optJSONObject(i) ?: continue
-                val chunk = chunkFrame.objOrNull("chunk") ?: chunkFrame
-                next = applyChunk(next, chunk)
-            }
-            next = next.markStreaming(true)
+        val stream = attempt?.arrOrNull("stream") ?: return state
+        var next = state
+        for (i in 0 until stream.length()) {
+            val chunkFrame = stream.optJSONObject(i) ?: continue
+            val chunk = chunkFrame.objOrNull("chunk") ?: chunkFrame
+            next = applyChunk(next, chunk)
         }
-        return next
+        return next.markStreaming(true)
     }
 
     fun applyEvent(state: ChatUiState, event: JSONObject): ChatUiState {

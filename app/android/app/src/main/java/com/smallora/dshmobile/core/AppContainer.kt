@@ -1,9 +1,10 @@
 package com.smallora.dshmobile.core
 
 import android.content.Context
+import java.io.File
 
 /**
- * 依赖容器（interfaces §5.3）：UI 通过 container.store/api/repo/files/admin 访问 core。
+ * 依赖容器（interfaces §5.3）：UI 通过 container.store/api/repo/files/admin/chatCache 访问 core。
  * 登录成功后 token 落 SharedPreferences，并同步到 ApiClient。
  */
 class AppContainer(context: Context) {
@@ -11,7 +12,10 @@ class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
     val store = SettingsStore(appContext)
     val api = ApiClient(appContext)
-    val repo = SessionRepository(api, store)
+
+    /** 对话历史本地缓存（应用私有目录 filesDir/chat-history，明文消息；设置页可一键清除）。 */
+    val chatCache = ChatHistoryCache(File(appContext.filesDir, "chat-history"))
+    val repo = SessionRepository(api, store, chatCache)
     val files = FilesClient(api)
     val admin = AdminClient(api)
 
