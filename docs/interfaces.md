@@ -270,7 +270,8 @@ data class StreamPoll(val items: List<Pair<Long, JSONObject>>, val next: Long, v
 // StreamPump：每个流一个协程循环 open→poll(since)→分发 items→更新 since；断线/closed 时按
 // 1.5s→60s 退避重开；由 SessionRepository 持有，向 UI 暴露 StateFlow（UI 不直接 poll）。
 
-class SessionRepository(api: ApiClient, store: SettingsStore) {
+class SessionRepository(api: ApiClient, store: SettingsStore? = null, cache: ChatHistoryCache? = null) {
+  // cache = null 时行为与 v0.1.14 完全一致（不读/不写本地历史缓存）
   val sessions: StateFlow<List<SessionRow>>
   val connection: StateFlow<ConnState>
   val pending: StateFlow<List<PendingRequest>>
@@ -298,6 +299,30 @@ class SessionRepository(api: ApiClient, store: SettingsStore) {
   fun dismissGoal(sessionId: String)                 // 手动隐藏目标卡片（按 goal.id；完成的目标自动隐藏）
   suspend fun setModel(id: String, selection: ModelSelection)
   suspend fun fork(id: String, atSeq: Long? = null): String?
+  // 测试/生命周期用（internal）：本地历史索引事件数、立即落盘（不等 800ms 去抖）
+  internal fun cachedEventCount(sessionId: String): Int
+  internal suspend fun flushChatCache(sessionId: String)
+}
+
+class ChatHistoryCache(rootDir: java.io.File, limits: Limits = Limits()) {
+  data class Limits(maxSessions: Int = 60, maxTotalBytes: Long = 64L shl 20, maxFileBytes: Long = 4L shl 20)
+  data class CachedHistory(
+    val sessionId: String, val serverKey: String,
+    val events: List<JSONObject>,      // durable 事件（seq 升序）
+    val projections: JSONObject?,      // 裁剪后 title/goal/todos/modelSelection
+    val cwd: String?, val hasMoreOlder: Boolean, val cursor: Long, val updatedAt: Long,
+  )
+  data class Stats(val sessions: Int, val bytes: Long)
+  fun load(serverKey: String, sessionId: String): CachedHistory?   // 阻塞 IO；损坏/版本不符删除后返回 null，不抛异常
+  fun save(history: CachedHistory)                                  // 阻塞 IO；单文件裁剪 + 原子写 + 容量淘汰
+  fun delete(serverKey: String, sessionId: String)
+  fun clearAll()                                                    // 设置页「清除对话缓存」
+  fun stats(): Stats
+  companion object {
+    const val FORMAT_VERSION = 1
+    fun serverKey(base: String): String            // 文件系统安全、稳定；空白 base → "unknown"
+    fun sessionFileName(sessionId: String): String // 安全 id 原样返回，否则 h-<sha256 前 32 位>
+  }
 }
 
 class FilesClient(api: ApiClient) {
@@ -324,7 +349,7 @@ class SettingsStore(context: Context) {
   var passwordChanged: Boolean
 }
 
-class AppContainer(context: Context) { val store; val api; val repo; val files; val admin }
+class AppContainer(context: Context) { val store; val api; val repo; val files; val admin; val chatCache }
 ```
 
 ### 5.4 导航 / 主题 / 屏幕签名（core 定义，ui 使用）
@@ -356,7 +381,11 @@ class AppNavState { var route: Route; fun go(route: Route); fun back() }
 ### 5.5 测试
 
 - core：`app/src/test/java/.../JsonTest.kt`、`RepositoryTest.kt`（JVM，`testImplementation 'org.json:json:20240303'`），覆盖 JSON 解析、事件归一化、去重/排序。
+- core 对话历史缓存（JVM）：`ChatHistoryCacheTest`（16 例，文件格式/roundtrip/损坏与版本容错/LRU 淘汰/单文件裁剪/路径安全）、
+  `ChatHistoryMergeTest`（8 例，`ChatReducer.replayHistory` 重放与快照合并等价、投影/字段保留）、
+  `ChatHistoryRepositoryTest`（8 例，缓存命中/快照合并/缺口补齐/翻页写回/重启/多服务器/无缓存回归/损坏容错）。
 - ui：`app/android/app/src/test/java/com/smallora/dshmobile/ui/md/MarkdownTest.kt`（纯 JVM，验证转义与代码块；允许写在 src/test 下，视为 ui 的测试文件）；Compose UI 走真机验收。
+- CI：`.github/workflows/android.yml` 在 release 构建前跑 `./gradlew :app:testReleaseUnitTest`，新增 JVM 用例自动纳入。
 
 ## 6. Android 平台行为
 
@@ -372,6 +401,8 @@ class AppNavState { var route: Route; fun go(route: Route); fun back() }
 
 - 服务端 `~/.dsh-mobile/config.json`：`{version:1, password:{algo:'scrypt',salt,hash}, mustChangePassword, devices:[{id,name,platform,tokenHash,createdAt,lastSeenAt}], roots:[], port:{...}, log:{...}}`
 - App `SharedPreferences`（`dsh_mobile`）：`servers`（JSON [{id,name,base}]）、`token.<serverId>`、`currentServer`、`settings`（theme/notify/bgInterval）、`draft.<sessionId>`、`deviceName`。
+- App 私有目录 `filesDir/chat-history/<serverKey>/<sessionFileName(sessionId)>.json`：对话历史本地缓存（明文 durable 事件 + 裁剪投影，
+  格式见 SPEC §7；容量每会话 500 条事件 / 60 会话 / 64MB，文件级 LRU）。不含会话列表与图片字节，无加密、无开关；设置页可一键清除。
 
 ## 8. 错误码（网关自有）
 
@@ -469,3 +500,20 @@ Repository 新增：`fetchAttachment(sessionId, attachmentId): Pair<String,ByteA
   `<带 空格.md>`；`#anchor`；或 `README.md` 这类文件名）只渲染标签文本（不显示 URL、不可点击）；
   `javascript:` / `data:` / `file:` 等危险 scheme 与非路径文字目标（如 `[详见](见下节)`）保持整段字面显示（安全约定不变）。
 - 无 HTTP/网关契约变化。
+
+### 9.8 未发布 App 契约补充（对话历史本地缓存）
+
+- `core/ChatHistoryCache.kt`（新增，纯 JVM，无 Android API 依赖）：`ChatHistoryCache(rootDir: File, limits: Limits = Limits())`
+  + `Limits` / `CachedHistory` / `Stats`；`load/save/delete/clearAll/stats` 均为阻塞 IO 且线程安全（`@Synchronized`）。
+  `load` 对损坏 JSON / 版本不符 / sessionId 不符的文件删除后返回 null（**绝不抛异常**）；`save` 原子写（同目录临时文件 +
+  rename），单文件超 `maxFileBytes` 时从最旧事件裁剪并强制 `hasMoreOlder=true`，写后按 `lastModified` 最旧优先淘汰且不淘汰
+  本次刚写的文件。companion：`FORMAT_VERSION = 1`、`serverKey(base)`、`sessionFileName(sessionId)`；文件格式见 SPEC §7。
+- `SessionRepository(api, store = null, cache: ChatHistoryCache? = null)`：`cache == null` 时行为与 v0.1.14 完全一致；
+  `cache != null` 时进入会话先读缓存重放、follow 快照按 seq 增量合并、缺口补齐、翻页写回。新增 `internal fun cachedEventCount(sessionId)`、
+  `internal suspend fun flushChatCache(sessionId)`（测试/生命周期用）。
+- `ChatReducer.replayHistory(base, events, projections, cwd, hasMore)`：先应用投影与 cwd，再按 seq 升序重放事件；
+  保留 `base` 的 pending/queued/permission/commands/error/dismissedGoalId，**不**注入流式占位。
+  `ChatReducer.applyAssistantStreamBaseline(state, snapshot)`：从 follow opening snapshot 恢复进行中的助手流式文本（抽取复用）。
+- `SettingsViewModel.UiState` 新增 `cacheSessions: Int`、`cacheBytes: Long` 与 `clearChatCache()`；设置页「存储」分组新增
+  「清除对话缓存」（副标题显示「已缓存 N 个会话 · X MB」，二次确认后调用 `clearAll`）。
+- 无 HTTP / 网关 / 插件契约变化（功能仅 App 侧；本版本未发布）。

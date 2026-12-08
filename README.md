@@ -64,7 +64,7 @@ systemctl --user restart dsh-web
 
 - 从 [GitHub Releases](https://github.com/small-ora/dsh-mobile/releases) 下载 `dsh-mobile-v<version>.apk`（仅 arm64-v8a，Android 12+）。
 - 签名固定（见 [docs/RELEASING.md](docs/RELEASING.md)），同签名可直接覆盖升级。
-- 主要界面：对话（工作区筛选/下拉刷新/过程折叠/排队消息插队删除）、文件（浏览/上传/下载/预览）、设置（服务器/改口令/设备/通知/外观/关于）。
+- 主要界面：对话（工作区筛选/下拉刷新/过程折叠/排队消息插队删除；已拉取的历史本地缓存，进入会话先显示缓存、断网也能看已看过的对话）、文件（浏览/上传/下载/预览）、设置（服务器/改口令/设备/通知/外观/存储「清除对话缓存」/关于）。
 
 ### 首次连接
 
@@ -130,6 +130,13 @@ app/android 原生 Android App（core/ + ui/，Kotlin + Compose）
 tests/      网关 node:test
 scripts/    检查、E2E、构建与 APK 门禁
 ```
+
+测试分层：
+
+- 网关：`npm run check`（手写 JS 语法门禁）+ `npm test`（`tests/`，`node:test`）。
+- Android core（JVM，JUnit4 + `org.json:json`）：`app/android/app/src/test/` 下 `core/*Test.kt` 与 `ui/*Test.kt`（Markdown/图片解析等纯 JVM 用例）。
+- 对话历史缓存相关：`ChatHistoryCacheTest`（16 例：文件格式/roundtrip/损坏与版本容错/LRU 淘汰/单文件裁剪）、`ChatHistoryMergeTest`（8 例：`ChatReducer.replayHistory` 重放与快照合并等价、字段保留）、`ChatHistoryRepositoryTest`（8 例：缓存命中/快照合并/缺口补齐/翻页写回/重启/多服务器/无缓存回归/损坏容错）。
+- CI：`.github/workflows/android.yml` 在 release 构建前跑 `:app:testReleaseUnitTest`，上述 JVM 用例随构建自动执行；网关用 `npm test`。Compose 界面走真机冒烟。
 
 ## 安全要点
 

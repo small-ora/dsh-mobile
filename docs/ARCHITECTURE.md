@@ -69,6 +69,21 @@ App ──POST /api/rpc {method, args}──▶ Gateway ──POST /api/<method>
 
 `StreamPump` 负责每流 open→poll→分发→since 更新；`ChatReducer` 把 DSH 事件/帧归一化为上述模型（宽松解析，未知事件忽略）。
 
+### 4.1 对话历史本地缓存
+
+- `ChatHistoryCache`（`core/ChatHistoryCache.kt`，纯 JVM、无 Android API 依赖）：每个（服务器, 会话）一个 JSON 文件
+  `filesDir/chat-history/<serverKey>/<sessionFileName(sessionId)>.json`，保存已拉取的 durable 事件（`type/seq/time/data`）、
+  裁剪后的投影（title/goal/todos/modelSelection）、`cwd`、`cursor`、`hasMoreOlder`（格式见 `interfaces.md` §7 与 SPEC §7）。
+- 缓存键：`serverKey = sanitize(authority) + "-" + sha256(归一化 base) 前 8 位`，不同服务器/会话互不覆盖；sessionId 不是
+  `[A-Za-z0-9_-]{1,80}` 时文件名走 `h-<sha256 前 32 位>`，避免路径穿越与非法字符。
+- 进入会话：先 `load` 缓存并按 seq 升序重放（`ChatReducer.replayHistory`），再开 `session/follow`；快照按 seq 合并进内存索引
+  （不清空本地更早历史），本地末尾与新快照起点有 `seq` 缺口时用 `session/page` 有界补齐（最多 6 页 × 50 条）。`loadOlder`
+  以本地最小 seq 为 `beforeSeq` 拉更早记录并写回缓存。
+- 落盘：durable 事件按 seq 进 `TreeMap` 索引，单会话 800ms 去抖合并写一次；`closeSession` / `releaseSession` 强制 flush。
+  存储层为同目录临时文件 + rename 的原子写；流式增量帧与图片字节不落盘。
+- 容量：每会话最多 500 条事件；会话文件 ≤ 60 个、总字节 ≤ 64MB、单文件 ≤ 4MB。单文件超限从最旧事件裁剪并标记
+  `hasMoreOlder`；文件级超限按修改时间最旧优先淘汰（LRU），不淘汰本次刚写的文件。缓存损坏/版本不符时丢弃重拉。
+
 ## 5. DSH 版本与兼容
 
 - 目标 DSH：`0.2.1-rc.2`（现代协议：`/api/<method>` + `args`、`/api/remote.mux`、`$events` waterfall、`commands/*`、`permissionPresets/catalog`）。
@@ -84,3 +99,4 @@ App ──POST /api/rpc {method, args}──▶ Gateway ──POST /api/<method>
 | WS（网关→DSH）断开 | 长轮询流打 reset，自动重连后重开所有已注册流 |
 | App 断线 | StreamPump 指数退避重开；`session/follow` 重新拉快照 |
 | 长轮询被中间层截断 | 25s 内返回；App 以 `next` 续拉，不丢事件 |
+| 缓存文件损坏/版本不符 | `ChatHistoryCache.load` 删除该文件并返回 null，按无缓存走网络重拉；不抛异常、不崩溃 |
