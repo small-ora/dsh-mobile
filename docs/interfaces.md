@@ -381,9 +381,9 @@ class AppNavState { var route: Route; fun go(route: Route); fun back() }
 ### 5.5 测试
 
 - core：`app/src/test/java/.../JsonTest.kt`、`RepositoryTest.kt`（JVM，`testImplementation 'org.json:json:20240303'`），覆盖 JSON 解析、事件归一化、去重/排序。
-- core 对话历史缓存（JVM）：`ChatHistoryCacheTest`（17 例，文件格式/roundtrip/损坏与版本容错/LRU 淘汰/单文件裁剪/路径安全）、
-  `ChatHistoryMergeTest`（8 例，`ChatReducer.replayHistory` 重放与快照合并等价、投影/字段保留）、
-  `ChatHistoryRepositoryTest`（8 例，缓存命中/快照合并/缺口补齐/翻页写回/重启/多服务器/无缓存回归/损坏容错）。
+- core 对话历史缓存（JVM）：`ChatHistoryCacheTest`（18 例，文件格式/roundtrip/损坏与版本容错/LRU 淘汰/单文件裁剪/路径安全）、
+  `ChatHistoryMergeTest`（9 例，`ChatReducer.replayHistory` 重放与快照合并等价、投影/字段保留）、
+  `ChatHistoryRepositoryTest`（13 例，缓存命中/快照合并/缺口补齐/翻页写回/重启/多服务器/无缓存回归/损坏容错）。
 - ui：`app/android/app/src/test/java/com/smallora/dshmobile/ui/md/MarkdownTest.kt`（纯 JVM，验证转义与代码块；允许写在 src/test 下，视为 ui 的测试文件）；Compose UI 走真机验收。
 - CI：`.github/workflows/android.yml` 在 release 构建前跑 `./gradlew :app:testReleaseUnitTest`，新增 JVM 用例自动纳入。
 
@@ -501,19 +501,22 @@ Repository 新增：`fetchAttachment(sessionId, attachmentId): Pair<String,ByteA
   `javascript:` / `data:` / `file:` 等危险 scheme 与非路径文字目标（如 `[详见](见下节)`）保持整段字面显示（安全约定不变）。
 - 无 HTTP/网关契约变化。
 
-### 9.8 未发布 App 契约补充（对话历史本地缓存）
+### 9.8 App 契约补充（对话历史本地缓存，v0.1.15 起 / v0.1.16 修订）
 
 - `core/ChatHistoryCache.kt`（新增，纯 JVM，无 Android API 依赖）：`ChatHistoryCache(rootDir: File, limits: Limits = Limits())`
   + `Limits` / `CachedHistory` / `Stats`；`load/save/delete/clearAll/stats` 均为阻塞 IO 且线程安全（`@Synchronized`）。
+  `Limits(maxSessions=60, maxTotalBytes=64MiB, maxFileBytes=4MiB, maxEventsPerSession=500)`。
   `load` 对损坏 JSON / 版本不符 / sessionId 不符的文件删除后返回 null（**绝不抛异常**）；`save` 原子写（同目录临时文件 +
-  rename），单文件超 `maxFileBytes` 时从最旧事件裁剪并强制 `hasMoreOlder=true`，写后按 `lastModified` 最旧优先淘汰且不淘汰
-  本次刚写的文件。companion：`FORMAT_VERSION = 1`、`serverKey(base)`、`sessionFileName(sessionId)`；文件格式见 SPEC §7。
+  rename），按 `maxEventsPerSession` 与 `maxFileBytes` 从最旧事件裁剪并强制 `hasMoreOlder=true`，写后按最近访问（读取刷新
+  mtime）最旧优先淘汰且不淘汰本次刚写的文件。companion：`FORMAT_VERSION = 1`、`serverKey(base)`、`sessionFileName(sessionId)`。
 - `SessionRepository(api, store = null, cache: ChatHistoryCache? = null)`：`cache == null` 时行为与 v0.1.14 完全一致；
-  `cache != null` 时进入会话先读缓存重放、follow 快照按 seq 增量合并、缺口补齐、翻页写回。新增 `internal fun cachedEventCount(sessionId)`、
-  `internal suspend fun flushChatCache(sessionId)`（测试/生命周期用）。
-- `ChatReducer.replayHistory(base, events, projections, cwd, hasMore)`：先应用投影与 cwd，再按 seq 升序重放事件；
-  保留 `base` 的 pending/queued/permission/commands/error/dismissedGoalId，**不**注入流式占位。
+  `cache != null` 时进入会话先读缓存重放、follow 快照按 seq 增量合并、缺口补齐、翻页写回。**内存/UI 索引不裁剪**（500 条只约束
+  落盘）；去抖落盘至多每 800ms 一次且不重置已排队的写。新增 `suspend fun clearChatCache()`（清文件并丢弃内存索引）、
+  `internal fun cachedEventCount(sessionId)`、`internal suspend fun flushChatCache(sessionId)`。
+- `ChatReducer.replayHistory(base, events, projections, cwd, hasMore, keepStreaming = false)`：先应用投影与 cwd，再按 seq 升序
+  重放事件；保留 `base` 的 pending/queued/permission/commands/error/dismissedGoalId；`keepStreaming=true` 时保留正在流式输出的
+  助手项（翻页/缺口补齐重建用；快照路径传 false 由基线重建）。
   `ChatReducer.applyAssistantStreamBaseline(state, snapshot)`：从 follow opening snapshot 恢复进行中的助手流式文本（抽取复用）。
 - `SettingsViewModel.UiState` 新增 `cacheSessions: Int`、`cacheBytes: Long` 与 `clearChatCache()`；设置页「存储」分组新增
-  「清除对话缓存」（副标题显示「已缓存 N 个会话 · X MB」，二次确认后调用 `clearAll`）。
-- 无 HTTP / 网关 / 插件契约变化（功能仅 App 侧；本版本未发布）。
+  「清除对话缓存」（副标题显示「已缓存 N 个会话 · X MB」，二次确认后调用 `SessionRepository.clearChatCache()`）。
+- 无 HTTP / 网关 / 插件契约变化（功能仅 App 侧）。

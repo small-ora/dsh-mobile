@@ -217,6 +217,44 @@ class ChatHistoryMergeTest {
     }
 
     @Test
+    fun replayHistoryKeepsStreamingItemWhenRequested() {
+        // assistant-stream 帧不落盘：翻页/缺口补齐重建时必须保留正在生成的回答
+        var base = ChatReducer.initial("s1").copy(items = listOf(ChatItem.User("e:1", "问", emptyList())))
+        base = ChatReducer.applyAssistantStream(
+            base,
+            JSONObject("""{"type":"start","attemptId":"a1","revision":1}"""),
+        )
+        base = ChatReducer.applyAssistantStream(
+            base,
+            JSONObject("""{"type":"chunk","attemptId":"a1","index":0,"chunk":{"type":"text-delta","text":"正在回答"}}"""),
+        )
+        val replayed = ChatReducer.replayHistory(
+            base,
+            listOf(userEvent(1, "问"), assistantEvent(2, "更早的回复")),
+            null,
+            null,
+            hasMore = true,
+            keepStreaming = true,
+        )
+        assertEquals(3, replayed.items.size)
+        val streaming = replayed.items.last() as ChatItem.Assistant
+        assertEquals(ChatReducer.STREAMING_KEY, streaming.key)
+        assertEquals("正在回答", streaming.text)
+        assertTrue(streaming.streaming)
+
+        // 不保留时（快照路径会用快照基线重建）流式项应被清掉
+        val dropped = ChatReducer.replayHistory(
+            base,
+            listOf(userEvent(1, "问"), assistantEvent(2, "更早的回复")),
+            null,
+            null,
+            hasMore = true,
+            keepStreaming = false,
+        )
+        assertEquals(2, dropped.items.size)
+    }
+
+    @Test
     fun replayHistoryWithoutProjectionsKeepsGoalNull() {
         val state = ChatReducer.replayHistory(
             ChatReducer.initial("s1"),

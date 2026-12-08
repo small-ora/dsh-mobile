@@ -79,8 +79,11 @@ object ChatReducer {
      *
      * 先应用投影（title/goal/todos/selection）与 cwd，再按顺序重放事件——事件里的
      * `session/title`、`goal/change`、`todo/write` 会覆盖投影，与服务端快照的重放语义一致。
-     * pending/queued/permission/commands/error/dismissedGoalId 等**非历史字段**保留 [base] 的值；
-     * 流式占位不注入（由 [applyAssistantStreamBaseline] 在快照到达后恢复）。
+     * pending/queued/permission/commands/error/dismissedGoalId 等**非历史字段**保留 [base] 的值。
+     *
+     * [keepStreaming] 为 true 时保留正在流式输出的助手项（`assistant-stream` 帧不落盘，
+     * 翻页/缺口补齐重建时必须保留，否则会抹掉正在生成的回答）。快照到达时传 false，
+     * 由 [applyAssistantStreamBaseline] 用快照基线重新建立流式项。
      *
      * 纯函数（JVM 可测）。
      */
@@ -90,7 +93,13 @@ object ChatReducer {
         projections: JSONObject?,
         cwd: String?,
         hasMore: Boolean,
+        keepStreaming: Boolean = false,
     ): ChatUiState {
+        val streamingItem = if (keepStreaming) {
+            base.items.firstOrNull { it is ChatItem.Assistant && it.key == STREAMING_KEY }
+        } else {
+            null
+        }
         var next = base.copy(
             items = emptyList(),
             hasMore = hasMore,
@@ -106,6 +115,9 @@ object ChatReducer {
             )
         }
         for (event in events) next = applyEvent(next, event)
+        if (streamingItem != null && next.items.none { it.key == STREAMING_KEY }) {
+            next = next.copy(items = next.items + streamingItem)
+        }
         return next
     }
 

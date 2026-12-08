@@ -142,6 +142,9 @@ class ChatHistoryRepositoryTest {
             it.setSession(server, "token")
         }
 
+        fun assistantStreamFrame(frame: JSONObject): JSONObject =
+            JSONObject().put("type", "assistant-stream").put("frame", frame)
+
         fun await(timeoutMs: Long = 5_000, condition: () -> Boolean) {
             val deadline = System.currentTimeMillis() + timeoutMs
             while (System.currentTimeMillis() < deadline) {
@@ -369,6 +372,162 @@ class ChatHistoryRepositoryTest {
             assertFalse("无缓存时不显示向上翻页", state.hasMore)
             assertTrue(api.pageRequests.isEmpty())
             assertEquals(0, repo.cachedEventCount("s1"))
+        } finally {
+            repo.stop()
+        }
+    }
+
+    // ------------------------------------------------------------ 审查回归：内存索引不因落盘上限裁剪（P0）
+
+    @Test
+    fun loadOlderStillWorksAfterIndexExceedsCacheCap() = runBlocking {
+        val cache = ChatHistoryCache(root)
+        val seeded = (501L..1000L).map { seq ->
+            if (seq % 2 == 0L) assistantEvent(seq, "m$seq") else userEvent(seq, "m$seq")
+        }
+        cache.save(
+            ChatHistoryCache.CachedHistory(
+                sessionId = "s1",
+                serverKey = ChatHistoryCache.serverKey(SERVER),
+                events = seeded,
+                projections = JSONObject().put("title", "长会话"),
+                cwd = null,
+                hasMoreOlder = true,
+                cursor = 1000L,
+                updatedAt = 1L,
+            ),
+        )
+        val api = newApi()
+        api.pageResponder = { request ->
+            if (request.longOr("beforeSeq", -1L) == 501L) {
+                page((401L..500L).map { seq -> userEvent(seq, "m$seq") }, hasMore = true)
+            } else {
+                emptyPage()
+            }
+        }
+        val repo = SessionRepository(api, null, cache)
+        try {
+            repo.openSession("s1")
+            await { repo.chatState("s1").value.items.size == 500 }
+            repo.loadOlder("s1")
+            // 关键回归：刚拉到的 401..500 不得被 500 条上限裁掉（否则界面无进展、无限重复请求）
+            await { repo.chatState("s1").value.items.size == 600 }
+            val state = repo.chatState("s1").value
+            assertEquals("e:401", state.items.first().key)
+            assertTrue("更早历史仍应可继续翻", state.hasMore)
+            assertEquals(600, repo.cachedEventCount("s1"))
+
+            // 落盘仍遵守每会话 500 条：只裁磁盘、不裁内存/UI
+            repo.closeSession("s1")
+            val saved = cache.load(ChatHistoryCache.serverKey(SERVER), "s1")
+            assertEquals(500, saved?.events?.size)
+            assertEquals(501L, saved!!.events.first().optLong("seq"))
+            assertTrue(saved.hasMoreOlder)
+        } finally {
+            repo.stop()
+        }
+    }
+
+    // ------------------------------------------------------------ 审查回归：流式项（不落盘）不被翻页抹掉（P1）
+
+    @Test
+    fun streamingItemSurvivesLoadOlder() = runBlocking {
+        val cache = ChatHistoryCache(root)
+        seedCache(cache, listOf(userEvent(5, "五"), assistantEvent(6, "六")), hasMoreOlder = true, cursor = 6)
+        val api = newApi()
+        api.pageResponder = { page(listOf(userEvent(3, "三"), assistantEvent(4, "四")), hasMore = false) }
+        api.pushFollowFrames(
+            assistantStreamFrame(JSONObject().put("type", "start").put("attemptId", "a1").put("revision", 1)),
+            assistantStreamFrame(
+                JSONObject().put("type", "chunk").put("attemptId", "a1").put("index", 0)
+                    .put("chunk", JSONObject().put("type", "text-delta").put("text", "正在回答")),
+            ),
+        )
+        val repo = SessionRepository(api, null, cache)
+        try {
+            repo.openSession("s1")
+            await { repo.chatState("s1").value.items.any { it.key == ChatReducer.STREAMING_KEY } }
+            repo.loadOlder("s1")
+            await { repo.chatState("s1").value.items.size == 5 }
+            val streaming = repo.chatState("s1").value.items.last() as ChatItem.Assistant
+            assertEquals(ChatReducer.STREAMING_KEY, streaming.key)
+            assertEquals("正在回答", streaming.text)
+        } finally {
+            repo.stop()
+        }
+    }
+
+    @Test
+    fun assistantStreamFramesAreNotCached() = runBlocking {
+        val cache = ChatHistoryCache(root)
+        val api = newApi()
+        api.pushFollowFrames(
+            snapshot(1, hasMore = false, events = listOf(userEvent(1, "一"))),
+            assistantStreamFrame(JSONObject().put("type", "start").put("attemptId", "a1").put("revision", 1)),
+            assistantStreamFrame(
+                JSONObject().put("type", "chunk").put("attemptId", "a1").put("index", 0)
+                    .put("chunk", JSONObject().put("type", "text-delta").put("text", "流式文本")),
+            ),
+        )
+        val repo = SessionRepository(api, null, cache)
+        try {
+            repo.openSession("s1")
+            await { repo.chatState("s1").value.items.any { it.key == ChatReducer.STREAMING_KEY } }
+            repo.closeSession("s1")
+            val saved = cache.load(ChatHistoryCache.serverKey(SERVER), "s1")
+            assertEquals("流式增量帧不落盘", 1, saved?.events?.size)
+            assertEquals("user/message", saved!!.events.single().optString("type"))
+        } finally {
+            repo.stop()
+        }
+    }
+
+    // ------------------------------------------------------------ 审查回归：清缓存不得被已打开会话写回
+
+    @Test
+    fun clearChatCacheDropsFilesAndInMemoryIndex() = runBlocking {
+        val cache = ChatHistoryCache(root)
+        seedCache(cache, listOf(userEvent(1, "一"), assistantEvent(2, "二")), hasMoreOlder = false, cursor = 2)
+        val repo = SessionRepository(newApi(), null, cache)
+        try {
+            repo.openSession("s1")
+            await { repo.chatState("s1").value.items.size == 2 }
+            repo.clearChatCache()
+            assertEquals(0, repo.cachedEventCount("s1"))
+            assertEquals(0, cache.stats().sessions)
+            repo.closeSession("s1")
+            assertEquals("清空后不得被已打开会话写回", 0, cache.stats().sessions)
+        } finally {
+            repo.stop()
+        }
+    }
+
+    // ------------------------------------------------------------ AC2：快照合并不清掉本地投影/cwd
+
+    @Test
+    fun snapshotMergeKeepsCachedProjectionsAndCwd() = runBlocking {
+        val cache = ChatHistoryCache(root)
+        cache.save(
+            ChatHistoryCache.CachedHistory(
+                sessionId = "s1",
+                serverKey = ChatHistoryCache.serverKey(SERVER),
+                events = listOf(userEvent(1, "一"), assistantEvent(2, "二")),
+                projections = JSONObject().put("title", "本地标题"),
+                cwd = "/root/w",
+                hasMoreOlder = true,
+                cursor = 2L,
+                updatedAt = 1L,
+            ),
+        )
+        val api = newApi()
+        api.pushFollowFrames(snapshot(4, hasMore = true, events = listOf(userEvent(3, "三"), assistantEvent(4, "四"))))
+        val repo = SessionRepository(api, null, cache)
+        try {
+            repo.openSession("s1")
+            await { repo.chatState("s1").value.items.size == 4 }
+            val state = repo.chatState("s1").value
+            assertEquals("本地标题", state.title)
+            assertEquals("/root/w", state.cwd)
         } finally {
             repo.stop()
         }

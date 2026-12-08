@@ -315,6 +315,23 @@ class ChatHistoryCacheTest {
         assertTrue("最旧事件应被丢弃", loaded.events.first().optLong("seq") > 1L)
     }
 
+    @Test
+    fun maxEventsPerSessionTrimsOldestOnSave() {
+        // 防御：调用方传了超量事件时，存储层按条数上限保留最新一段并标记「还有更早」
+        val cache = cache(
+            ChatHistoryCache.Limits(maxEventsPerSession = 10, maxFileBytes = Long.MAX_VALUE),
+        )
+        val events = (1L..30L).map { event(it) }
+        cache.save(history(sessionId = "s", events = events, hasMoreOlder = false))
+
+        val loaded = cache.load(serverKey, "s")
+        assertNotNull(loaded)
+        assertEquals(10, loaded!!.events.size)
+        assertEquals("保留的应是最新事件", 21L, loaded.events.first().optLong("seq"))
+        assertEquals(30L, loaded.events.last().optLong("seq"))
+        assertTrue("裁剪后必须标记 hasMoreOlder", loaded.hasMoreOlder)
+    }
+
     // ---- 临时文件残留 ----
 
     @Test

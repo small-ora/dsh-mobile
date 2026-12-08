@@ -831,20 +831,18 @@ class SessionRepository(
                 val history = histories[sessionId]
                 if (history != null) {
                     // 有本地历史：按 seq 合并快照（不整屏重拉），再重放缓存 + 快照
-                    val oldMax = synchronized(history) {
-                        if (history.events.isEmpty()) -1L else history.events.lastKey()
-                    }
-                    val snapshotMin = mergeSnapshotLocked(history, value)
-                    renderHistory(sessionId)
+                    mergeSnapshotLocked(history, value)
+                    // 快照路径不保留旧流式项：下面用快照基线重新建立（避免文本重复累积）
+                    renderHistory(sessionId, keepStreaming = false)
                     updateChat(sessionId) { ChatReducer.applyAssistantStreamBaseline(it, value) }
                     synchronized(history) {
                         if (history.events.isNotEmpty()) minimumSeqs[sessionId] = history.events.firstKey()
                     }
                     val title = chatState(sessionId).value.title
                     if (title.isNotEmpty()) updateRow(sessionId) { it.copy(title = title) }
-                    // 本地缓存末尾与新快照之间存在 seq 缺口：只向服务端补缺失的一段（有界）
-                    if (oldMax >= 0 && snapshotMin > oldMax + 1) {
-                        scope.launch { fillGap(sessionId, history, oldMax, snapshotMin, cursor) }
+                    // 索引内部若有缺失 seq（长时间未打开/补齐超限），只补缺失段（有界，可跨次继续）
+                    if (synchronized(history) { firstGapLocked(history) } != null) {
+                        scope.launch { fillInternalGaps(sessionId, history, cursor) }
                     }
                     scheduleCacheSave(sessionId)
                 } else {
@@ -871,9 +869,9 @@ class SessionRepository(
                 if (seq >= 0) {
                     minimumSeqs.merge(sessionId, seq) { a, b -> minOf(a, b) }
                 }
-                updateChat(sessionId) { ChatReducer.applyEvent(it, event) }
-                // 本地历史索引：durable 事件按 seq 入索引 + 去抖落盘（流式增量帧不缓存）
+                // 本地历史索引先行，再更新 UI：避免 renderHistory 读到落后于 UI 的索引（审查 P1 交错）
                 histories[sessionId]?.let { history -> storeEvent(history, event) }
+                updateChat(sessionId) { ChatReducer.applyEvent(it, event) }
                 when (event.eventType()) {
                     "session/title" -> event.eventData().strOrNull("title")?.let { title ->
                         updateRow(sessionId) { it.copy(title = title) }
@@ -929,20 +927,28 @@ class SessionRepository(
         return histories.putIfAbsent(sessionId, history) ?: history
     }
 
-    /** 用内存索引重放当前会话历史（缓存/快照/翻页/缺口补齐后都走这里）。 */
-    private fun renderHistory(sessionId: String) {
+    /**
+     * 用内存索引重放当前会话历史（缓存/快照/翻页/缺口补齐后都走这里）。
+     *
+     * 读索引与写 UI 状态放在同一把会话锁内：否则 StreamPump 的实时事件可能在两步之间到达并被
+     * 本次重放覆盖（审查 P1）。[keepStreaming] 为 true 时保留正在流式输出的助手项——该帧不落盘，
+     * 翻页/缺口补齐不能把它抹掉。
+     */
+    private fun renderHistory(sessionId: String, keepStreaming: Boolean = true) {
         val history = histories[sessionId] ?: return
-        val view = synchronized(history) {
+        synchronized(history) {
             val first = if (history.events.isEmpty()) -1L else history.events.firstKey()
-            HistoryView(
+            val view = HistoryView(
                 events = history.events.values.toList(),
                 projections = history.projections,
                 cwd = history.cwd,
                 hasMore = history.hasMoreOlder && first > 0,
             )
-        }
-        updateChat(sessionId) {
-            ChatReducer.replayHistory(it, view.events, view.projections, view.cwd, view.hasMore)
+            updateChat(sessionId) {
+                ChatReducer.replayHistory(
+                    it, view.events, view.projections, view.cwd, view.hasMore, keepStreaming,
+                )
+            }
         }
     }
 
@@ -953,14 +959,12 @@ class SessionRepository(
         synchronized(history) {
             history.events[seq] = event
             if (seq > history.cursor) history.cursor = seq
-            trimEventsLocked(history)
         }
         scheduleCacheSave(history.sessionId)
     }
 
-    /** 把 follow opening snapshot 合并进索引（按 seq 去重），返回快照内最小 seq（无记录返回 -1）。 */
-    private fun mergeSnapshotLocked(history: SessionHistory, snapshot: JSONObject): Long {
-        var snapshotMin = -1L
+    /** 把 follow opening snapshot 合并进索引（按 seq 去重并刷新投影/cwd）。内存索引不做条数裁剪。 */
+    private fun mergeSnapshotLocked(history: SessionHistory, snapshot: JSONObject) {
         synchronized(history) {
             val records = snapshot.arrOrNull("records")
             if (records != null) {
@@ -971,7 +975,6 @@ class SessionRepository(
                     val seq = event.eventSeq()
                     if (seq < 0) continue
                     history.events[seq] = event
-                    if (snapshotMin < 0 || seq < snapshotMin) snapshotMin = seq
                 }
             }
             val cursor = snapshot.longOr("cursor", 0L)
@@ -982,9 +985,7 @@ class SessionRepository(
             snapshot.objOrNull("header")?.strOrNull("cwd")?.let { history.cwd = it }
             val mergedMin = if (history.events.isEmpty()) -1L else history.events.firstKey()
             history.hasMoreOlder = mergedMin > 0 && (snapshot.boolOr("hasMore", false) || history.hasMoreOlder)
-            trimEventsLocked(history)
         }
-        return snapshotMin
     }
 
     /** 把 session/page 返回的 records 合并进索引（调用方需持有 history 锁）。 */
@@ -998,63 +999,58 @@ class SessionRepository(
             if (seq < 0) continue
             history.events[seq] = event
         }
-        trimEventsLocked(history)
+    }
+
+    /** 返回索引中第一处缺失 seq 区间（区间内 seq 全缺，含端点）；无缺口返回 null。 */
+    private fun firstGapLocked(history: SessionHistory): Pair<Long, Long>? {
+        var previous: Long? = null
+        for (seq in history.events.keys) {
+            val prev = previous
+            if (prev != null && seq > prev + 1) return (prev + 1) to (seq - 1)
+            previous = seq
+        }
+        return null
     }
 
     /**
-     * 只补「本地缓存末尾 → 新快照起点」之间的缺失 seq（SPEC AC3）。
-     * 有界：最多 [GAP_FILL_MAX_PAGES] 页；网络失败静默放弃（下次进入/翻页仍可继续）。
+     * 补齐索引内部的缺失 seq（SPEC AC3）：从缺口右端向左按 [GAP_FILL_PAGE_SIZE] 拉取，
+     * 每轮重新检测缺口，最多 [GAP_FILL_MAX_PAGES] 页/次；补齐不足时保留缺口，
+     * 下次快照/进入会继续补（不会永久静默断层）。网络失败静默放弃。
      */
-    private suspend fun fillGap(
-        sessionId: String,
-        history: SessionHistory,
-        oldMaxSeq: Long,
-        snapshotMinSeq: Long,
-        snapshotCursor: Long,
-    ) {
-        var before = snapshotMinSeq
-        var filled = 0
-        while (filled < GAP_FILL_MAX_PAGES) {
+    private suspend fun fillInternalGaps(sessionId: String, history: SessionHistory, throughSeq: Long) {
+        var pages = 0
+        while (pages < GAP_FILL_MAX_PAGES) {
+            val gap = synchronized(history) { firstGapLocked(history) } ?: break
+            // beforeSeq 是开区间：用「缺口右侧第一个已存在 seq」作为上界
             val request = JSONObject()
                 .put("address", JSONObject().put("kind", "session").put("sessionId", sessionId))
-                .put("throughSeq", snapshotCursor)
-                .put("beforeSeq", before)
+                .put("throughSeq", throughSeq)
+                .put("beforeSeq", gap.second + 1)
                 .put("maxMessages", GAP_FILL_PAGE_SIZE)
             val page = try {
                 api.rpc("session/page", JSONObject().put("request", request))
             } catch (_: Exception) {
-                return
+                break
             }
             val records = page.arrOrNull("records")
-            if (records == null || records.length() == 0) return
-            var minSeq = Long.MAX_VALUE
-            synchronized(history) {
-                for (i in 0 until records.length()) {
-                    val record = records.optJSONObject(i) ?: continue
-                    val event = record.objOrNull("event")
-                        ?: record.takeIf { it.has("type") && !it.has("event") } ?: continue
-                    val seq = event.eventSeq()
-                    if (seq < 0) continue
-                    history.events[seq] = event
-                    if (seq < minSeq) minSeq = seq
-                }
-            }
-            filled++
-            if (minSeq <= oldMaxSeq + 1) break
-            if (!page.boolOr("hasMore", false)) break
-            before = minSeq
+            if (records == null || records.length() == 0) break
+            synchronized(history) { mergeRecordsLocked(history, records) }
+            pages++
         }
-        if (filled > 0) {
+        if (pages > 0) {
             renderHistory(sessionId)
             scheduleCacheSave(sessionId)
         }
     }
 
-    /** 去抖落盘：同一会话 800ms 内多次变更只写一次（进程被杀最多丢 0.8s 增量）。 */
+    /**
+     * 合并落盘（至多每 [CACHE_SAVE_DEBOUNCE_MS] 写一次，**不重置**已排队的写）：
+     * 持续有事件时也不会整轮不落盘，进程被杀最多丢 0.8s 增量。
+     */
     private fun scheduleCacheSave(sessionId: String) {
         val history = histories[sessionId] ?: return
         if (cache == null) return
-        history.saveJob?.cancel()
+        if (history.saveJob?.isActive == true) return
         history.saveJob = scope.launch {
             delay(CACHE_SAVE_DEBOUNCE_MS)
             synchronized(history) { history.saveJob = null }
@@ -1068,28 +1064,29 @@ class SessionRepository(
         withContext(Dispatchers.IO) { runCatching { cacheStore.save(snapshot) } }
     }
 
+    /**
+     * 生成待落盘快照：**只在落盘时**裁剪到每会话 [CACHE_MAX_EVENTS] 条（保留最新一段）。
+     * 内存/UI 索引不裁剪——否则翻页刚拉到的更早事件会被立刻裁掉，界面无进展且已看历史消失（审查 P0）。
+     */
     private fun takeHistorySnapshot(history: SessionHistory): ChatHistoryCache.CachedHistory =
         synchronized(history) {
+            val all = history.events.values.toList()
+            val events = if (all.size > CACHE_MAX_EVENTS) {
+                all.subList(all.size - CACHE_MAX_EVENTS, all.size)
+            } else {
+                all
+            }
             ChatHistoryCache.CachedHistory(
                 sessionId = history.sessionId,
                 serverKey = history.serverKey,
-                events = history.events.values.toList(),
+                events = events,
                 projections = history.projections,
                 cwd = history.cwd,
-                hasMoreOlder = history.hasMoreOlder,
+                hasMoreOlder = history.hasMoreOlder || all.size > events.size,
                 cursor = history.cursor,
                 updatedAt = System.currentTimeMillis(),
             )
         }
-
-    /** 裁剪到每会话上限；裁剪掉的事件在服务端仍有，故更早历史标记为存在。 */
-    private fun trimEventsLocked(history: SessionHistory) {
-        if (history.events.size <= CACHE_MAX_EVENTS) return
-        while (history.events.size > CACHE_MAX_EVENTS) {
-            history.events.pollFirstEntry() ?: break
-            history.hasMoreOlder = true
-        }
-    }
 
     /** 只保留 reducer 重放需要的投影字段，减小缓存文件。 */
     private fun pruneProjections(values: JSONObject): JSONObject? {
@@ -1101,6 +1098,17 @@ class SessionRepository(
     /** 测试/诊断：某会话当前索引里的事件数。 */
     internal fun cachedEventCount(sessionId: String): Int =
         histories[sessionId]?.let { synchronized(it) { it.events.size } } ?: 0
+
+    /**
+     * 清除全部本地对话缓存（设置页「清除对话缓存」）：先丢弃内存索引并取消待写任务，
+     * 再删文件——否则已打开会话的后续 flush 会把文件写回来（审查 P2）。
+     */
+    suspend fun clearChatCache() {
+        for (history in histories.values) history.saveJob?.cancel()
+        histories.clear()
+        val cacheStore = cache ?: return
+        withContext(Dispatchers.IO) { runCatching { cacheStore.clearAll() } }
+    }
 
     /** 测试/诊断：把某会话缓存立即落盘（不等待去抖）。 */
     internal suspend fun flushChatCache(sessionId: String) {
@@ -1211,15 +1219,15 @@ class SessionRepository(
     private companion object {
         const val QUEUE_POLL_INTERVAL_MS = 2_000L
 
-        /** 每会话最多缓存事件数（更早的历史裁剪后仍可从服务端翻页拉回）。 */
+        /** 每会话**落盘**事件数上限（内存/UI 索引不裁剪，翻页仍可看到更早历史）。 */
         const val CACHE_MAX_EVENTS = 500
 
         /** 单会话缓存落盘去抖（毫秒）。 */
         const val CACHE_SAVE_DEBOUNCE_MS = 800L
 
-        /** 快照与本地缓存之间的缺口补齐上限（页数）与每页消息数。 */
-        const val GAP_FILL_MAX_PAGES = 6
-        const val GAP_FILL_PAGE_SIZE = 50
+        /** 索引缺口补齐上限（页数）与每页消息数；不足时保留缺口，下次进入继续补。 */
+        const val GAP_FILL_MAX_PAGES = 10
+        const val GAP_FILL_PAGE_SIZE = 100
 
         /** 缓存文件里保留的投影字段（reducer 重放用）。 */
         val PROJECTION_KEYS = listOf("title", "goal", "todos", "modelSelection")

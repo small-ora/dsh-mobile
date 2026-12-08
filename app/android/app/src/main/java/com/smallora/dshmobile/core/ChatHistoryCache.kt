@@ -28,11 +28,12 @@ class ChatHistoryCache(
 
     // ---- 数据形状 ----
 
-    /** 容量上限：会话文件数、总字节数、单文件字节数。 */
+    /** 容量上限：会话文件数、总字节数、单文件字节数、单会话事件数。 */
     data class Limits(
         val maxSessions: Int = 60,
         val maxTotalBytes: Long = 64L * 1024 * 1024,
         val maxFileBytes: Long = 4L * 1024 * 1024,
+        val maxEventsPerSession: Int = 500,
     )
 
     /**
@@ -149,9 +150,15 @@ class ChatHistoryCache(
         // 清掉上次异常中止可能残留的临时文件，保证目录里只有 *.json
         sweepTemporaryFiles()
 
-        // ---- 单文件容量：从最旧事件开始丢弃，直到整文件字节数不超过 maxFileBytes ----
+        // ---- 单会话条数上限：从最旧事件开始丢弃（防御调用方未裁剪） ----
         var events = history.events
         var hasMoreOlder = history.hasMoreOlder
+        if (limits.maxEventsPerSession > 0 && events.size > limits.maxEventsPerSession) {
+            events = events.takeLast(limits.maxEventsPerSession)
+            hasMoreOlder = true
+        }
+
+        // ---- 单文件容量：从最旧事件开始丢弃，直到整文件字节数不超过 maxFileBytes ----
         var payload = encode(history, events, hasMoreOlder)
         if (limits.maxFileBytes > 0 && utf8Length(payload) > limits.maxFileBytes && events.isNotEmpty()) {
             // 事件按 seq 升序，丢最旧的 = 从头部丢；体积随保留条数单调，二分找最少丢弃条数

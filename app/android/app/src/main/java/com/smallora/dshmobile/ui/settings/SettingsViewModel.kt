@@ -212,7 +212,8 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     fun clearChatCache() {
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) {
-                runCatching { container.chatCache.clearAll() }.isSuccess
+                // 先让仓库丢弃内存索引/取消待写任务，再删文件（否则已打开会话会把缓存写回来）
+                runCatching { container.repo.clearChatCache() }.isSuccess
             }
             val stats = withContext(Dispatchers.IO) {
                 runCatching { container.chatCache.stats() }

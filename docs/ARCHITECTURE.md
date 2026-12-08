@@ -79,10 +79,13 @@ App ──POST /api/rpc {method, args}──▶ Gateway ──POST /api/<method>
 - 进入会话：先 `load` 缓存并按 seq 升序重放（`ChatReducer.replayHistory`），再开 `session/follow`；快照按 seq 合并进内存索引
   （不清空本地更早历史），本地末尾与新快照起点有 `seq` 缺口时用 `session/page` 有界补齐（最多 6 页 × 50 条）。`loadOlder`
   以本地最小 seq 为 `beforeSeq` 拉更早记录并写回缓存。
-- 落盘：durable 事件按 seq 进 `TreeMap` 索引，单会话 800ms 去抖合并写一次；`closeSession` / `releaseSession` 强制 flush。
-  存储层为同目录临时文件 + rename 的原子写；流式增量帧与图片字节不落盘。
-- 容量：每会话最多 500 条事件；会话文件 ≤ 60 个、总字节 ≤ 64MB、单文件 ≤ 4MB。单文件超限从最旧事件裁剪并标记
-  `hasMoreOlder`；文件级超限按修改时间最旧优先淘汰（LRU），不淘汰本次刚写的文件。缓存损坏/版本不符时丢弃重拉。
+- 落盘：durable 事件按 seq 进 `TreeMap` 索引（**内存/UI 索引不裁剪**，翻页可一直看到本次已拉取的全部历史），
+  单会话至多每 800ms 写一次（合并写、不重置已排队的写）；`closeSession` 同步 flush，`releaseSession` 异步 flush。
+  存储层为同目录临时文件 + rename 的原子写；流式增量帧与图片字节不落盘（翻页/缺口补齐重建时保留流式占位项）。
+- 容量：**只在落盘时**每会话保留最新 500 条事件；会话文件 ≤ 60 个、总字节 ≤ 64MB、单文件 ≤ 4MB。超限从最旧事件裁剪并标记
+  `hasMoreOlder`；文件级超限按最近访问（读取会刷新 mtime）最旧优先淘汰（LRU），不淘汰本次刚写的文件。
+- 缺口：快照合并后扫描索引内部缺口，从缺口右端向左最多补 10 页 × 100 条；不足时保留缺口，下次进入/重连继续补。
+  缓存损坏/版本不符时丢弃重拉。`clearAll`（设置页）同时丢弃内存索引，避免已打开会话把缓存写回。
 
 ## 5. DSH 版本与兼容
 
