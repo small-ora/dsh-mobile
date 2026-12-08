@@ -60,6 +60,7 @@ import com.smallora.dshmobile.ui.AppNavState
 import com.smallora.dshmobile.ui.Route
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 
 /**
  * 聊天页：DeepSeek 官方简洁风。
@@ -111,6 +112,10 @@ fun ChatScreen(sessionId: String, container: AppContainer, nav: AppNavState) {
     var showFunctions by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     var stickToBottom by remember { mutableStateOf(true) }
+    // 进入会话后「首批内容」是否已滚到底部：缓存/快照批量到达时，列表初始布局大概率先停在顶部，
+    // 会把 stickToBottom 抢先置为 false，导致自动滚动被跳过、界面停在最上面（需手动下滑）。
+    // 因此首批内容到达时无条件滚一次底（不依赖 stickToBottom），之后才交给跟随逻辑。
+    var didInitialScroll by remember(sessionId) { mutableStateOf(false) }
     var commandMenuDismissed by remember { mutableStateOf(false) }
 
     BackHandler { nav.back() }
@@ -179,9 +184,17 @@ fun ChatScreen(sessionId: String, container: AppContainer, nav: AppNavState) {
     val streamingTick = state.items.lastOrNull { it is ChatItem.Assistant }
         ?.let { (it as ChatItem.Assistant).text.length + if (it.streaming) 1 else 0 } ?: 0
     LaunchedEffect(state.items.size, displayItems.size, streamingTick) {
-        if (displayItems.isNotEmpty() && stickToBottom) {
-            val lastIndex = displayItems.size - 1 + if (state.hasMore) 1 else 0
-            listState.scrollToItem(lastIndex.coerceAtLeast(0))
+        if (displayItems.isEmpty()) return@LaunchedEffect
+        val lastIndex = (displayItems.size - 1 + if (state.hasMore) 1 else 0).coerceAtLeast(0)
+        if (!didInitialScroll) {
+            // 首批内容（本地缓存 / 服务端快照）到达：等列表完成首次布局后再无条件滚到底部。
+            // 若在布局前就调用 scrollToItem，可能被按「0 条」夹回顶部，表现为进入会话停在最上面。
+            snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
+            listState.scrollToItem(lastIndex)
+            didInitialScroll = true
+            stickToBottom = true
+        } else if (stickToBottom) {
+            listState.scrollToItem(lastIndex)
         }
     }
 
