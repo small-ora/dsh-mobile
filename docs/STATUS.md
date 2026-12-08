@@ -6,9 +6,9 @@
 
 | 项 | 当前 |
 | --- | --- |
-| 项目 / App / 插件 | **v0.1.15**（App `0.1.15`，插件 `0.1.15`，网关 `0.1.15`） |
-| 最新 Release | https://github.com/small-ora/dsh-mobile/releases/tag/v0.1.15 |
-| 发布资产 | `dsh-mobile-v0.1.15.apk`（arm64-v8a，Android 12+）、`dsh-mobile-plugin-0.1.15.tgz`、各自 `.sha256` |
+| 项目 / App / 插件 | **v0.1.16**（App `0.1.16`，插件 `0.1.16`，网关 `0.1.16`） |
+| 最新 Release | https://github.com/small-ora/dsh-mobile/releases/tag/v0.1.16 |
+| 发布资产 | `dsh-mobile-v0.1.16.apk`（arm64-v8a，Android 12+）、`dsh-mobile-plugin-0.1.16.tgz`、各自 `.sha256` |
 
 ## 组件状态
 
@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | 网关 `gateway/` | ✅ 稳定 | 52 个 node:test；鉴权/限速/RPC/长轮询/文件/附件/反代信任 |
 | 插件 `plugin/` | ✅ 稳定 | `/mobile` 面板（状态/口令/设备管理/日志）、Cookie 交换、网关守护 |
-| App `app/android/` | ✅ 可用（用户真机自测） | Kotlin + Compose；207 个 JVM 单测（含对话缓存 33 例）；APK 门禁通过 |
+| App `app/android/` | ✅ 可用（用户真机自测） | Kotlin + Compose；214 个 JVM 单测（含对话缓存 40 例）；APK 门禁通过 |
 | CI | ✅ | tag `v*` → 单测 + APK 门禁 + Release |
 | 文档 | ✅ | README + 架构/接口/安全/排障/发布/状态 |
 
